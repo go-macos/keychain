@@ -1,0 +1,491 @@
+//go:build darwin
+
+package keychain
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/go-macos/objc"
+)
+
+// fakeSE is a seAPI whose calls can be made to fail one at a time. It tracks
+// every handle it hands out, so a test can assert that an error path released
+// everything it acquired, and none twice.
+type fakeSE struct {
+	t     *testing.T
+	next  uintptr
+	live  map[uintptr]bool
+	data  map[uintptr][]byte
+	calls int
+
+	failOp       string // the operation that returns 0
+	failDataCall int    // 1-based dataCreate call that returns 0
+	dataCalls    int
+	errHandle    bool // a failing call also hands back a CFError
+	code         int  // the code errCode reports; fakeErrCode when 0
+	failDictCall int  // 1-based newDict call that returns 0
+	dictCalls    int
+	signHook     func()
+	failSignCall int // 1-based sign call that returns 0
+	signCalls    int
+
+	pub []byte // the X9.63 bytes copyExternal returns
+	sig []byte
+	oid []byte
+}
+
+const (
+	fakeOIDHandle = 9999
+	fakeErrCode   = 77
+)
+
+func goodPub() []byte {
+	p := make([]byte, 65)
+	p[0] = 4
+	for i := 1; i < len(p); i++ {
+		p[i] = byte(i)
+	}
+	return p
+}
+
+// installFake swaps the API and the loader for a fake and restores them.
+func installFake(t *testing.T) *fakeSE {
+	t.Helper()
+	f := &fakeSE{
+		t: t, next: 100, live: map[uintptr]bool{}, data: map[uintptr][]byte{},
+		pub: goodPub(), sig: []byte{0x30, 0x06, 1, 2, 3}, oid: []byte("wrapped-key"),
+	}
+	oldSE, oldLoader := se, seLoader
+	se = f.api()
+	seLoader = func() error { f.calls++; return nil }
+	t.Cleanup(func() { se, seLoader = oldSE, oldLoader })
+	return f
+}
+
+func (f *fakeSE) alloc(data []byte) uintptr {
+	f.next++
+	f.live[f.next] = true
+	if data != nil {
+		f.data[f.next] = data
+	}
+	return f.next
+}
+
+// op returns a fresh handle, or 0 (and a CFError when asked) if op is the one
+// to fail.
+func (f *fakeSE) op(name string, e *uintptr, data []byte) uintptr {
+	f.calls++
+	if f.failOp == name {
+		if e != nil && f.errHandle {
+			*e = f.alloc(nil)
+		}
+		return 0
+	}
+	return f.alloc(data)
+}
+
+func (f *fakeSE) api() seAPI {
+	return seAPI{
+		acCreate: func(e *uintptr) uintptr { return f.op("acCreate", e, nil) },
+		newDict: func() uintptr {
+			f.dictCalls++
+			if f.dictCalls == f.failDictCall {
+				f.calls++
+				return 0
+			}
+			return f.op("newDict", nil, nil)
+		},
+		dictSet:      func(d, k, v uintptr) { f.calls++ },
+		numberCreate: func(bits int32) uintptr { return f.op("numberCreate", nil, nil) },
+		dictGet: func(d, k uintptr) uintptr {
+			f.calls++
+			if f.failOp == "dictGet" {
+				return 0
+			}
+			f.data[fakeOIDHandle] = f.oid
+			return fakeOIDHandle
+		},
+		createRandom:   func(a uintptr, e *uintptr) uintptr { return f.op("createRandom", e, nil) },
+		createWithData: func(d, a uintptr, e *uintptr) uintptr { return f.op("createWithData", e, nil) },
+		copyPublic:     func(k uintptr) uintptr { return f.op("copyPublic", nil, nil) },
+		copyExternal:   func(k uintptr, e *uintptr) uintptr { return f.op("copyExternal", e, f.pub) },
+		copyAttrs:      func(k uintptr) uintptr { return f.op("copyAttrs", nil, nil) },
+		sign: func(k, d uintptr, e *uintptr) uintptr {
+			if f.signHook != nil {
+				f.signHook()
+			}
+			f.signCalls++
+			if f.signCalls == f.failSignCall {
+				f.calls++
+				return 0
+			}
+			return f.op("sign", e, f.sig)
+		},
+		dataCreate: func(b []byte) uintptr {
+			f.calls++
+			f.dataCalls++
+			if f.dataCalls == f.failDataCall {
+				return 0
+			}
+			return f.alloc(append([]byte{}, b...))
+		},
+		dataBytes: func(d uintptr) []byte { f.calls++; return f.data[d] },
+		release: func(cf uintptr) {
+			f.calls++
+			if cf == 0 || !f.live[cf] {
+				f.t.Errorf("release of %d: zero or not live (double release)", cf)
+				return
+			}
+			delete(f.live, cf)
+		},
+		errCode: func(e uintptr) int {
+			f.calls++
+			if f.code != 0 {
+				return f.code
+			}
+			return fakeErrCode
+		},
+	}
+}
+
+func (f *fakeSE) assertNoLeak() {
+	f.t.Helper()
+	if len(f.live) != 0 {
+		f.t.Errorf("handles leaked: %v", f.live)
+	}
+}
+
+func wantOp(t *testing.T, err error, op string) *Error {
+	t.Helper()
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("err = %v, want *Error op %s", err, op)
+	}
+	if e.Op != op {
+		t.Fatalf("op = %q, want %q", e.Op, op)
+	}
+	return e
+}
+
+func TestFakeNewFailures(t *testing.T) {
+	for _, c := range []struct {
+		fail, op string
+		status   int32
+	}{
+		{"acCreate", "secureenclave-access-control", fakeErrCode},
+		{"numberCreate", "secureenclave-number", -1},
+		{"createRandom", "secureenclave-create", fakeErrCode},
+		{"copyAttrs", "secureenclave-attributes", -1},
+		{"dictGet", "secureenclave-blob", -1},
+		{"copyPublic", "secureenclave-public", -1},
+		{"copyExternal", "secureenclave-public", fakeErrCode},
+	} {
+		f := installFake(t)
+		f.failOp, f.errHandle = c.fail, true
+		k, err := NewSecureEnclaveKey()
+		if k != nil {
+			t.Fatalf("%s: got a key", c.fail)
+		}
+		if e := wantOp(t, err, c.op); e.Status != c.status {
+			t.Errorf("%s: status = %d, want %d", c.fail, e.Status, c.status)
+		}
+		f.assertNoLeak()
+	}
+}
+
+// A failed dictionary allocation, first (private attrs) or second (key attrs).
+func TestFakeNewDictFailures(t *testing.T) {
+	for call := 1; call <= 2; call++ {
+		f := installFake(t)
+		f.failDictCall = call
+		k, err := NewSecureEnclaveKey()
+		if k != nil {
+			t.Fatalf("dict call %d: got a key", call)
+		}
+		wantOp(t, err, "secureenclave-dict")
+		f.assertNoLeak()
+	}
+}
+
+func TestFakeNewWithoutErrorHandle(t *testing.T) {
+	f := installFake(t)
+	f.failOp = "createRandom" // no CFError handed back
+	_, err := NewSecureEnclaveKey()
+	if e := wantOp(t, err, "secureenclave-create"); e.Status != -1 {
+		t.Errorf("status = %d, want -1", e.Status)
+	}
+	f.assertNoLeak()
+}
+
+func TestFakeNewLoaderError(t *testing.T) {
+	f := installFake(t)
+	boom := errors.New("no symbols")
+	seLoader = func() error { f.calls++; return boom }
+	if _, err := NewSecureEnclaveKey(); !errors.Is(err, boom) {
+		t.Fatalf("New err = %v", err)
+	}
+	if _, err := LoadSecureEnclaveKey([]byte("x")); !errors.Is(err, boom) {
+		t.Fatalf("Load err = %v", err)
+	}
+	if f.calls != 2 { // the two loader calls only
+		t.Errorf("calls = %d, want 2: nothing may run after a failed load", f.calls)
+	}
+}
+
+func TestFakeNewSuccess(t *testing.T) {
+	f := installFake(t)
+	k, err := NewSecureEnclaveKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(k.PublicKey(), goodPub()) || !bytes.Equal(k.Blob(), f.oid) {
+		t.Errorf("pub %x blob %q", k.PublicKey(), k.Blob())
+	}
+	if len(f.live) != 1 || !f.live[k.ref] {
+		t.Errorf("live = %v, want only the key ref %d", f.live, k.ref)
+	}
+	k.Close()
+	k.Close()
+	f.assertNoLeak()
+}
+
+func TestFakeBadPublicKey(t *testing.T) {
+	for name, pub := range map[string][]byte{
+		"short":        goodPub()[:64],
+		"long":         append(goodPub(), 0),
+		"compressed":   append([]byte{2}, goodPub()[1:]...),
+		"uncompressed": append([]byte{4}, goodPub()[1:64]...),
+	} {
+		f := installFake(t)
+		f.pub = pub
+		if _, err := NewSecureEnclaveKey(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		f.assertNoLeak()
+	}
+}
+
+func TestFakeLoadRefusesBadSizeBeforeAnyCall(t *testing.T) {
+	f := installFake(t)
+	for name, blob := range map[string][]byte{"nil": nil, "empty": {}, "huge": make([]byte, maxSecureEnclaveBlob+1)} {
+		if _, err := LoadSecureEnclaveKey(blob); !errors.Is(err, ErrSecureEnclaveBlob) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if f.calls != 0 {
+		t.Errorf("%d calls made for a blob of the wrong size", f.calls)
+	}
+	// The largest accepted size goes through.
+	k, err := LoadSecureEnclaveKey(make([]byte, maxSecureEnclaveBlob))
+	if err != nil {
+		t.Fatalf("max size refused: %v", err)
+	}
+	k.Close()
+	f.assertNoLeak()
+}
+
+func TestFakeLoadFailures(t *testing.T) {
+	blob := []byte("a blob")
+	for _, c := range []struct {
+		name  string
+		setup func(f *fakeSE)
+		check func(error) bool
+	}{
+		{"first data", func(f *fakeSE) { f.failDataCall = 1 }, func(e error) bool { return isOp(e, "secureenclave-data") }},
+		{"second data", func(f *fakeSE) { f.failDataCall = 2 }, func(e error) bool { return isOp(e, "secureenclave-data") }},
+		{"createWithData no error", func(f *fakeSE) { f.failOp = "createWithData" }, func(e error) bool { return isOp(e, "secureenclave-load") }},
+		{"createWithData other code", func(f *fakeSE) { f.failOp, f.errHandle = "createWithData", true }, func(e error) bool {
+			var x *Error
+			return !errors.Is(e, ErrSecureEnclaveBlob) && errors.As(e, &x) && x.Op == "secureenclave-load" && x.Status == fakeErrCode
+		}},
+		{"createWithData param", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, errSecParam }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"createWithData not available", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, errSecNotAvailable }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"createWithData decode", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, errSecDecode }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"createWithData invalid data", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, errSecInvalidData }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"createWithData not found", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, int(errSecItemNotFound) }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"probe sign fails", func(f *fakeSE) { f.failSignCall = 1 }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"newDict", func(f *fakeSE) { f.failOp = "newDict" }, func(e error) bool { return isOp(e, "secureenclave-dict") }},
+		{"copyPublic", func(f *fakeSE) { f.failOp = "copyPublic" }, func(e error) bool { return isOp(e, "secureenclave-public") }},
+	} {
+		f := installFake(t)
+		c.setup(f)
+		k, err := LoadSecureEnclaveKey(blob)
+		if k != nil || err == nil || !c.check(err) {
+			t.Errorf("%s: key %v err %v", c.name, k, err)
+		}
+		f.assertNoLeak()
+	}
+}
+
+func isOp(err error, op string) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Op == op
+}
+
+func TestFakeLoadSuccessCopiesBlob(t *testing.T) {
+	f := installFake(t)
+	blob := []byte("a blob")
+	k, err := LoadSecureEnclaveKey(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob[0] = 'X'
+	if string(k.Blob()) != "a blob" {
+		t.Errorf("key shares the caller's blob: %q", k.Blob())
+	}
+	k.Close()
+	f.assertNoLeak()
+}
+
+func TestFakeSign(t *testing.T) {
+	f := installFake(t)
+	zero := &SecureEnclaveKey{}
+	if _, err := zero.Sign([]byte("m")); err == nil {
+		t.Error("a closed key signed")
+	}
+	k, err := NewSecureEnclaveKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.calls
+	if _, err := k.Sign(nil); err == nil {
+		t.Error("empty message signed")
+	} else if e := wantOp(t, err, "secureenclave-sign"); e.Status != -50 {
+		t.Errorf("status = %d, want -50", e.Status)
+	}
+	if f.calls != before {
+		t.Errorf("empty message reached the API: %d calls", f.calls-before)
+	}
+	sig, err := k.Sign([]byte("m"))
+	if err != nil || !bytes.Equal(sig, f.sig) {
+		t.Fatalf("sig %x err %v", sig, err)
+	}
+
+	f.failDataCall = f.dataCalls + 1
+	if _, err := k.Sign([]byte("m")); !isOp(err, "secureenclave-data") {
+		t.Errorf("data failure: %v", err)
+	}
+	f.failDataCall, f.failOp, f.errHandle = 0, "sign", true
+	if _, err := k.Sign([]byte("m")); err == nil {
+		t.Error("sign failure not reported")
+	} else if e := wantOp(t, err, "secureenclave-sign"); e.Status != fakeErrCode {
+		t.Errorf("status = %d, want %d", e.Status, fakeErrCode)
+	}
+	k.Close()
+	f.assertNoLeak()
+}
+
+// TestFakeCloseWaitsForSign: Close during a Sign must not free the key under it.
+func TestFakeCloseWaitsForSign(t *testing.T) {
+	f := installFake(t)
+	k, err := NewSecureEnclaveKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	f.signHook = func() { close(entered); <-proceed }
+	signed := make(chan error, 1)
+	go func() { _, err := k.Sign([]byte("m")); signed <- err }()
+	<-entered
+	closed := make(chan struct{})
+	go func() { k.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a Sign was in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(proceed)
+	if err := <-signed; err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	<-closed
+	if _, err := k.Sign([]byte("m")); err == nil {
+		t.Error("Sign after Close succeeded")
+	}
+	k.Close() // a second Close is harmless
+	f.assertNoLeak()
+}
+
+func TestBindSE(t *testing.T) {
+	registered := 0
+	register := func(map[string]uintptr) { registered++ }
+	okOpen := func(string) (uintptr, error) { return 1, nil }
+	okLookup := func(uintptr, string) (uintptr, error) { return 0x1000, nil }
+
+	boom := errors.New("no framework")
+	failOpen := func(string) (uintptr, error) { return 0, boom }
+	if err := bindSE(nil, failOpen, okLookup, register); !errors.Is(err, boom) {
+		t.Errorf("err = %v, want %v", err, boom)
+	}
+	if registered != 0 {
+		t.Fatal("symbols registered after a failed resolve")
+	}
+	if err := bindSE(nil, okOpen, okLookup, register); err != nil || registered != 1 {
+		t.Errorf("err %v, registered %d", err, registered)
+	}
+}
+
+func TestResolveSE(t *testing.T) {
+	const cf, sec = 1, 2
+	opener := func(failCF, failSec bool) func(string) (uintptr, error) {
+		return func(path string) (uintptr, error) {
+			switch {
+			case path == objc.CoreFoundation && failCF:
+				return 0, errors.New("cf")
+			case path == objc.CoreFoundation:
+				return cf, nil
+			case failSec:
+				return 0, errors.New("sec")
+			}
+			return sec, nil
+		}
+	}
+	okLookup := func(h uintptr, name string) (uintptr, error) { return 0x1000 + h, nil }
+
+	boom := errors.New("backend")
+	if _, err := resolveSE(boom, opener(false, false), okLookup); !errors.Is(err, boom) {
+		t.Errorf("backend error: %v", err)
+	}
+	if _, err := resolveSE(nil, opener(true, false), okLookup); err == nil {
+		t.Error("CoreFoundation failure not reported")
+	}
+	if _, err := resolveSE(nil, opener(false, true), okLookup); err == nil {
+		t.Error("Security failure not reported")
+	}
+
+	got := map[string]uintptr{}
+	addrs, err := resolveSE(nil, opener(false, false), func(h uintptr, name string) (uintptr, error) {
+		got[name] = h
+		return 0x1000 + h, nil
+	})
+	if err != nil || len(addrs) != len(seSymbols) {
+		t.Fatalf("addrs %d err %v", len(addrs), err)
+	}
+	if got["CFNumberCreate"] != cf || got["SecKeyCreateSignature"] != sec {
+		t.Errorf("symbols looked up in the wrong library: %v", got)
+	}
+
+	for _, s := range seSymbols {
+		_, err := resolveSE(nil, opener(false, false), func(h uintptr, name string) (uintptr, error) {
+			if name == s.name {
+				return 0x1000, errors.New("not found")
+			}
+			return 0x1000, nil
+		})
+		if err == nil {
+			t.Errorf("%s: lookup error not reported", s.name)
+		}
+		_, err = resolveSE(nil, opener(false, false), func(h uintptr, name string) (uintptr, error) {
+			if name == s.name {
+				return 0, nil
+			}
+			return 0x1000, nil
+		})
+		if err == nil {
+			t.Errorf("%s: a null symbol was accepted", s.name)
+		}
+	}
+}

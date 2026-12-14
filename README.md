@@ -57,6 +57,28 @@ Access-controlled items are pinned to
 replaced atomically (delete-then-add) on each write. Reading a `UserPresence`
 item triggers the system biometric prompt.
 
+### Secure Enclave signing keys
+
+`NewSecureEnclaveKey` creates a non-exportable ECDSA P-256 key inside the
+Secure Enclave; `Sign` signs with it (ASN.1 DER over the SHA-256 of the
+message); `PublicKey` is the 65-byte X9.63 point.
+
+```go
+k, err := keychain.NewSecureEnclaveKey()
+os.WriteFile("/var/db/app/machine.key", k.Blob(), 0o600) // opaque handle, not the key
+...
+k, err = keychain.LoadSecureEnclaveKey(blob)             // same key, same public key
+der, err := k.Sign(message)
+```
+
+The key is **not** stored in a keychain: a permanent Secure Enclave key needs
+a `keychain-access-groups` entitlement, and an unsigned binary gets
+`-34018`. The caller persists `Blob()` (the key's `kSecAttrTokenOID`, a wrapped
+handle that only this machine's Secure Enclave can use) and reloads it with
+`LoadSecureEnclaveKey`. Needs no code signing and no entitlement (measured
+with an unsigned binary on Apple silicon). On a Mac without a Secure Enclave,
+creation fails with `*Error`; the tests skip there.
+
 ## Why not `zalando/go-keyring` or `os/exec`?
 
 `go-keyring` shells out to the `security` CLI on macOS, which puts the secret on
