@@ -274,7 +274,11 @@ func cfError(op string, e uintptr) error {
 // the call returns an *Error with Op "secureenclave-create-timeout" (after a
 // hung load the Secure Enclave can block creation for at least 30 minutes), and a key that
 // arrives late is closed. While an earlier call is still stuck, a new call
-// returns the same timeout error at once, without starting any work.
+// returns the same timeout error at once, without starting any work. While an
+// earlier call is merely in flight (not yet past the deadline), a new call
+// returns an *Error with Op "secureenclave-busy" at once: only one load or
+// creation runs at a time. That is not a verdict of the hardware and not a
+// licence to make a new key; retry later.
 func NewSecureEnclaveKey() (*SecureEnclaveKey, error) {
 	if err := seLoader(); err != nil {
 		return nil, err
@@ -343,10 +347,15 @@ func createSecureEnclaveKey() (*SecureEnclaveKey, error) {
 // A damaged blob does NOT always give [ErrSecureEnclaveBlob]. Measured on a
 // real Secure Enclave over a 324-byte blob with bit 0 of each byte flipped
 // in turn (324 cases, not all 2592 single-bit flips): 256
-// refused, 62 made Security.framework block in SecKeyCreateWithData (always
-// the same ones: the last 62 bytes), and 6 still loaded and signed with the
-// original public key. The load therefore runs under a deadline (30 s): past
-// it the call returns an *Error with Op "secureenclave-load-timeout".
+// refused, 62 made Security.framework block (the call was not instrumented
+// below the whole load, so the blocking function is not known: SecKeyCreateWithData,
+// the public-key copies or the probe signature), always the same ones: the
+// last 62 bytes, and 6 still loaded and signed with the
+// original public key. The whole load, including the public-key copies and the
+// probe signature, therefore runs under a deadline (30 s): past
+// it the call returns an *Error with Op "secureenclave-load-timeout". Only one
+// load or creation runs at a time; a call that finds another in flight returns
+// an *Error with Op "secureenclave-busy" at once.
 //
 // Neither error proves by itself that the key is gone: see
 // [ErrSecureEnclaveBlob]. A caller must not make a new key on a timeout, and
@@ -371,11 +380,24 @@ func LoadSecureEnclaveKey(blob []byte) (*SecureEnclaveKey, error) {
 // stuckSecureEnclave counts the abandoned calls that have not returned yet.
 var stuckSecureEnclave atomic.Int32
 
-// boundedSecureEnclave runs f under the deadline. At most one abandoned call
-// is tolerated at a time, so a retrying caller cannot pile up threads.
+// seSlot holds one token while a load or creation is in flight, from its start
+// until f returns (an abandoned call keeps it), so at most one call into
+// Security.framework exists at a time and concurrent callers cannot each pin
+// an OS thread inside the deadline window.
+var seSlot = make(chan struct{}, 1)
+
+// boundedSecureEnclave runs f under the deadline, one call at a time. A call
+// that finds another in flight returns an *Error with Op "secureenclave-busy"
+// at once: that is not a verdict of the hardware, and not a timeout. While an
+// abandoned call is still stuck, the refusal is the timeout error instead.
 func boundedSecureEnclave(timeoutOp string, f func() (*SecureEnclaveKey, error)) (*SecureEnclaveKey, error) {
-	if stuckSecureEnclave.Load() > 0 {
-		return nil, &Error{Op: timeoutOp, Status: -1}
+	select {
+	case seSlot <- struct{}{}:
+	default:
+		if stuckSecureEnclave.Load() > 0 {
+			return nil, &Error{Op: timeoutOp, Status: -1}
+		}
+		return nil, &Error{Op: "secureenclave-busy", Status: -1}
 	}
 	type result struct {
 		k   *SecureEnclaveKey
@@ -394,9 +416,11 @@ func boundedSecureEnclave(timeoutOp string, f func() (*SecureEnclaveKey, error))
 				k.Close()
 			}
 			stuckSecureEnclave.Add(-1)
+			<-seSlot
 			abandonedHook()
 			return
 		}
+		<-seSlot
 		done <- result{k, err}
 	}()
 	timer := time.NewTimer(timeout)
@@ -461,7 +485,7 @@ func loadSecureEnclaveKey(blob []byte) (*SecureEnclaveKey, error) {
 	// A damaged blob can still yield a key reference (and even the original
 	// public key) that the Secure Enclave then refuses to use. Prove the key
 	// signs before handing it out.
-	if _, perr := k.Sign(probeMessage); perr != nil {
+	if _, perr := k.signNow(probeMessage); perr != nil {
 		k.Close()
 		return nil, probeError(perr)
 	}
@@ -543,12 +567,60 @@ func finishSecureEnclaveKey(ref uintptr, blob []byte) (*SecureEnclaveKey, error)
 // Sign signs message with ECDSA over its SHA-256 digest inside the Secure
 // Enclave and returns the signature in ASN.1 DER form, which
 // ecdsa.VerifyASN1 verifies against the SHA-256 of message.
+//
+// The call runs under the 30 s deadline: past it Sign returns an *Error with
+// Op "secureenclave-sign-timeout", and while any timed-out call is still stuck
+// further Sign calls on this key return the same error at once, so a caller
+// retrying after a timeout pins no further thread. Sign calls that overlap before any
+// has timed out each hold a thread until they return or time out.
 func (k *SecureEnclaveKey) Sign(message []byte) ([]byte, error) {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-	if k.ref == 0 {
+	if k.signStuck.Load() > 0 {
+		return nil, &Error{Op: "secureenclave-sign-timeout", Status: -1}
+	}
+	type result struct {
+		sig []byte
+		err error
+	}
+	var mu sync.Mutex
+	abandoned := false
+	done := make(chan result, 1)
+	go func() {
+		sig, err := k.signNow(message)
+		mu.Lock()
+		defer mu.Unlock()
+		if abandoned {
+			k.signStuck.Add(-1)
+			return
+		}
+		done <- result{sig, err}
+	}()
+	timer := time.NewTimer(secureEnclaveLoadTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.sig, r.err
+	case <-timer.C:
+		mu.Lock()
+		defer mu.Unlock()
+		select {
+		case r := <-done:
+			return r.sig, r.err
+		default:
+		}
+		abandoned = true
+		k.signStuck.Add(1)
+		return nil, &Error{Op: "secureenclave-sign-timeout", Status: -1}
+	}
+}
+
+// signNow signs without a deadline; the load probe uses it, already under the
+// deadline of the load.
+func (k *SecureEnclaveKey) signNow(message []byte) ([]byte, error) {
+	ref := k.acquire()
+	if ref == 0 {
 		return nil, &Error{Op: "secureenclave-sign", Status: -1}
 	}
+	defer k.leave()
 	if len(message) == 0 {
 		return nil, &Error{Op: "secureenclave-sign", Status: -50}
 	}
@@ -558,7 +630,7 @@ func (k *SecureEnclaveKey) Sign(message []byte) ([]byte, error) {
 	}
 	defer se.release(d)
 	var e uintptr
-	sig := se.sign(k.ref, d, &e)
+	sig := se.sign(ref, d, &e)
 	if sig == 0 {
 		return nil, cfError("secureenclave-sign", e)
 	}
@@ -567,11 +639,41 @@ func (k *SecureEnclaveKey) Sign(message []byte) ([]byte, error) {
 }
 
 // Close releases the key reference. The key itself survives in the Secure
-// Enclave and can be reopened from its blob.
+// Enclave and can be reopened from its blob. Close never blocks: while a Sign
+// is in flight the reference is released when the last one returns.
 func (k *SecureEnclaveKey) Close() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.ref != 0 {
+	k.closed = true
+	k.releaseIfIdle()
+}
+
+// acquire registers a Sign in flight and returns the reference, or 0 when the
+// key is closed. The mutex is held only for this bookkeeping, never across a
+// call into Security.framework, so Close cannot block behind a hung Sign.
+func (k *SecureEnclaveKey) acquire() uintptr {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed || k.ref == 0 {
+		return 0
+	}
+	k.inflight++
+	return k.ref
+}
+
+// leave ends a Sign in flight; the last one out releases the reference of a
+// key that was closed meanwhile.
+func (k *SecureEnclaveKey) leave() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.inflight--
+	k.releaseIfIdle()
+}
+
+// releaseIfIdle releases the reference once the key is closed and no Sign
+// holds it. k.mu must be held.
+func (k *SecureEnclaveKey) releaseIfIdle() {
+	if k.closed && k.inflight == 0 && k.ref != 0 {
 		se.release(k.ref)
 		k.ref = 0
 	}

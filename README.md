@@ -84,8 +84,10 @@ Errors of `LoadSecureEnclaveKey`:
 - `ErrSecureEnclaveBlob`: the blob is not a representation this Secure Enclave
   accepts. It is **not** licence to make a new key (the same code can come from
   a Secure Enclave that is briefly unreachable): stop and tell an operator.
-- `*Error` with `Op` `secureenclave-load-timeout`: Security.framework blocked
-  (30 s deadline). Measured on a real Secure Enclave over a 324-byte blob
+- `*Error` with `Op` `secureenclave-load-timeout`: a call into Security.framework
+  blocked (30 s deadline over the whole load: key creation from the blob, the
+  public-key copies and the probe signature; which of them blocks was not
+  instrumented). Measured on a real Secure Enclave over a 324-byte blob
   with one bit flipped (bit 0 of each byte, 324 cases; not all 2592 flips):
   256 refused, 62 blocked (the last 62 bytes, every time), 6
   still loaded and signed with the original key. A damaged blob can therefore
@@ -96,6 +98,13 @@ Errors of `LoadSecureEnclaveKey`:
 - `NewSecureEnclaveKey` has the same deadline (`secureenclave-create-timeout`):
   after a hang the Secure Enclave can refuse to create keys for a long time
   (measured: at least 30 minutes).
+- `*Error` with `Op` `secureenclave-busy`: another load or creation is in
+  flight; only one runs at a time, so concurrent callers cannot each pin an OS
+  thread. Not a hardware verdict and not a timeout: do not make a new key,
+  retry later.
+- `SecureEnclaveKey.Sign` has the same deadline (`secureenclave-sign-timeout`);
+  once one has timed out, further Sign calls on that key fail at once. `Close` never
+  blocks: the reference is released when the Sign calls in flight return.
 
 ## Why not `zalando/go-keyring` or `os/exec`?
 
