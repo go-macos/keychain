@@ -502,9 +502,9 @@ func TestFakeSignTimeout(t *testing.T) {
 	close(proceed)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		k.mu.RLock()
+		k.mu.Lock()
 		ref := k.ref
-		k.mu.RUnlock()
+		k.mu.Unlock()
 		if ref == 0 && !k.signStuck.Load() {
 			break
 		}
@@ -600,9 +600,9 @@ func TestFakeCloseWaitsForSign(t *testing.T) {
 	// The Sign released the reference on its way out.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		k.mu.RLock()
+		k.mu.Lock()
 		ref := k.ref
-		k.mu.RUnlock()
+		k.mu.Unlock()
 		if ref == 0 {
 			break
 		}

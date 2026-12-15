@@ -570,8 +570,9 @@ func finishSecureEnclaveKey(ref uintptr, blob []byte) (*SecureEnclaveKey, error)
 //
 // The call runs under the 30 s deadline: past it Sign returns an *Error with
 // Op "secureenclave-sign-timeout", and while that call is still stuck further
-// Sign calls on this key return the same error at once, so a retrying caller
-// pins at most one OS thread per key.
+// Sign calls on this key return the same error at once, so a caller retrying
+// after a timeout pins no further thread. Sign calls that overlap before any
+// has timed out each hold a thread until they return or time out.
 func (k *SecureEnclaveKey) Sign(message []byte) ([]byte, error) {
 	if k.signStuck.Load() {
 		return nil, &Error{Op: "secureenclave-sign-timeout", Status: -1}
@@ -615,12 +616,11 @@ func (k *SecureEnclaveKey) Sign(message []byte) ([]byte, error) {
 // signNow signs without a deadline; the load probe uses it, already under the
 // deadline of the load.
 func (k *SecureEnclaveKey) signNow(message []byte) ([]byte, error) {
-	k.mu.RLock()
-	defer k.releaseIfClosing()
-	defer k.mu.RUnlock()
-	if k.ref == 0 {
+	ref := k.acquire()
+	if ref == 0 {
 		return nil, &Error{Op: "secureenclave-sign", Status: -1}
 	}
+	defer k.leave()
 	if len(message) == 0 {
 		return nil, &Error{Op: "secureenclave-sign", Status: -50}
 	}
@@ -630,7 +630,7 @@ func (k *SecureEnclaveKey) signNow(message []byte) ([]byte, error) {
 	}
 	defer se.release(d)
 	var e uintptr
-	sig := se.sign(k.ref, d, &e)
+	sig := se.sign(ref, d, &e)
 	if sig == 0 {
 		return nil, cfError("secureenclave-sign", e)
 	}
@@ -642,19 +642,38 @@ func (k *SecureEnclaveKey) signNow(message []byte) ([]byte, error) {
 // Enclave and can be reopened from its blob. Close never blocks: while a Sign
 // is in flight the reference is released when the last one returns.
 func (k *SecureEnclaveKey) Close() {
-	k.closeReq.Store(true)
-	k.releaseIfClosing()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.closed = true
+	k.releaseIfIdle()
 }
 
-// releaseIfClosing releases the reference when Close was called and no Sign
-// holds the key. Close and the end of every Sign both call it after the flag
-// is set, so one of them always sees the other's effect.
-func (k *SecureEnclaveKey) releaseIfClosing() {
-	if !k.closeReq.Load() || !k.mu.TryLock() {
-		return
-	}
+// acquire registers a Sign in flight and returns the reference, or 0 when the
+// key is closed. The mutex is held only for this bookkeeping, never across a
+// call into Security.framework, so Close cannot block behind a hung Sign.
+func (k *SecureEnclaveKey) acquire() uintptr {
+	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.ref != 0 {
+	if k.closed || k.ref == 0 {
+		return 0
+	}
+	k.inflight++
+	return k.ref
+}
+
+// leave ends a Sign in flight; the last one out releases the reference of a
+// key that was closed meanwhile.
+func (k *SecureEnclaveKey) leave() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.inflight--
+	k.releaseIfIdle()
+}
+
+// releaseIfIdle releases the reference once the key is closed and no Sign
+// holds it. k.mu must be held.
+func (k *SecureEnclaveKey) releaseIfIdle() {
+	if k.closed && k.inflight == 0 && k.ref != 0 {
 		se.release(k.ref)
 		k.ref = 0
 	}

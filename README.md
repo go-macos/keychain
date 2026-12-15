@@ -103,7 +103,7 @@ Errors of `LoadSecureEnclaveKey`:
   thread. Not a hardware verdict and not a timeout: do not make a new key,
   retry later.
 - `SecureEnclaveKey.Sign` has the same deadline (`secureenclave-sign-timeout`);
-  while one is stuck, further Sign calls on that key fail at once. `Close` never
+  once one has timed out, further Sign calls on that key fail at once. `Close` never
   blocks: the reference is released when the Sign calls in flight return.
 
 ## Why not `zalando/go-keyring` or `os/exec`?

@@ -35,12 +35,14 @@ import (
 //
 // All entry points return [ErrUnsupported] off darwin.
 type SecureEnclaveKey struct {
-	mu   sync.RWMutex
+	mu   sync.Mutex
 	ref  uintptr // SecKeyRef, released by Close; guarded by mu
 	blob []byte
 	pub  []byte
 
-	closeReq  atomic.Bool // Close was called; the last Sign in flight releases ref
+	closed   bool // Close was called; guarded by mu
+	inflight int  // Sign calls holding ref; guarded by mu; the last one out releases a closed key's ref
+
 	signStuck atomic.Bool // a Sign passed its deadline and has not returned
 }
 
