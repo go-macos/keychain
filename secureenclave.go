@@ -3,6 +3,7 @@ package keychain
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 // A SecureEnclaveKey is an ECDSA P-256 private key that lives inside the
@@ -23,8 +24,11 @@ import (
 //	k, err = keychain.LoadSecureEnclaveKey(blob)
 //	der, err := k.Sign(message)
 //
-// A SecureEnclaveKey is safe for concurrent use: Sign calls may overlap, and
-// Close waits for the Sign calls in flight. Sign after Close fails.
+// A SecureEnclaveKey is safe for concurrent use: Sign calls may overlap. Close
+// never blocks: if a Sign is in flight, the reference is released when the last
+// one returns (never, if Security.framework never returns). Sign after Close
+// fails. Sign runs under the 30 s deadline of [LoadSecureEnclaveKey] and fails
+// with Op "secureenclave-sign-timeout" past it.
 //
 // This was verified on a normal user session. Running as root, or before the
 // first unlock after boot, has not been tested.
@@ -35,6 +39,9 @@ type SecureEnclaveKey struct {
 	ref  uintptr // SecKeyRef, released by Close; guarded by mu
 	blob []byte
 	pub  []byte
+
+	closeReq  atomic.Bool // Close was called; the last Sign in flight releases ref
+	signStuck atomic.Bool // a Sign passed its deadline and has not returned
 }
 
 // ErrSecureEnclaveBlob is returned by [LoadSecureEnclaveKey] when the blob is

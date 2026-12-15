@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"errors"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -400,6 +402,120 @@ func TestFakeCreateTimeout(t *testing.T) {
 	f.assertNoLeak()
 }
 
+// TestFakeConcurrentCallsRefusedAtOnce: while one creation is in flight (well
+// inside the deadline), every concurrent load or creation is refused at once
+// with the busy Op, and none reaches Security.framework.
+func TestFakeConcurrentCallsRefusedAtOnce(t *testing.T) {
+	f := installFake(t)
+	oldTimeout := secureEnclaveLoadTimeout
+	defer func() { secureEnclaveLoadTimeout = oldTimeout }()
+	secureEnclaveLoadTimeout = 30 * time.Second
+	seLoader = func() error { return nil } // concurrent callers must not touch f's counters
+	var entered atomic.Int32
+	inHook, proceed := make(chan struct{}), make(chan struct{})
+	f.createHook = func() {
+		if entered.Add(1) == 1 {
+			close(inHook)
+		}
+		<-proceed
+	}
+	first := make(chan error, 1)
+	go func() {
+		k, err := NewSecureEnclaveKey()
+		if k != nil {
+			k.Close()
+		}
+		first <- err
+	}()
+	<-inHook
+
+	const n = 8
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			var err error
+			if i%2 == 0 {
+				_, err = NewSecureEnclaveKey()
+			} else {
+				_, err = LoadSecureEnclaveKey([]byte("a blob"))
+			}
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if !isOp(err, "secureenclave-busy") {
+			t.Errorf("concurrent call: %v, want Op secureenclave-busy", err)
+		}
+	}
+	if c := entered.Load(); c != 1 {
+		t.Errorf("%d calls reached Security.framework, want 1", c)
+	}
+	close(proceed)
+	if err := <-first; err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	// The slot is free again.
+	f.createHook = nil
+	k, err := NewSecureEnclaveKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Close()
+	f.assertNoLeak()
+}
+
+// TestFakeSignTimeout: a hung Sign returns the sign timeout, further Sign calls
+// on that key fail at once, and Close does not wait for the stuck call.
+func TestFakeSignTimeout(t *testing.T) {
+	f := installFake(t)
+	k, err := NewSecureEnclaveKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := secureEnclaveLoadTimeout
+	defer func() { secureEnclaveLoadTimeout = old }()
+	secureEnclaveLoadTimeout = 50 * time.Millisecond
+	var entered atomic.Int32
+	proceed := make(chan struct{})
+	f.signHook = func() { entered.Add(1); <-proceed }
+	if _, err := k.Sign([]byte("m")); !isOp(err, "secureenclave-sign-timeout") {
+		t.Fatalf("sign: %v", err)
+	}
+	if _, err := k.Sign([]byte("m")); !isOp(err, "secureenclave-sign-timeout") {
+		t.Fatalf("second sign: %v", err)
+	}
+	if c := entered.Load(); c != 1 {
+		t.Errorf("%d signatures reached Security.framework, want 1", c)
+	}
+	closed := make(chan struct{})
+	go func() { k.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waits for a stuck Sign")
+	}
+	close(proceed)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		k.mu.RLock()
+		ref := k.ref
+		k.mu.RUnlock()
+		if ref == 0 && !k.signStuck.Load() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stuck Sign did not clean up")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	f.assertNoLeak()
+}
+
 func isOp(err error, op string) bool {
 	var e *Error
 	return errors.As(err, &e) && e.Op == op
@@ -473,15 +589,28 @@ func TestFakeCloseWaitsForSign(t *testing.T) {
 	closed := make(chan struct{})
 	go func() { k.Close(); close(closed) }()
 	select {
-	case <-closed:
-		t.Fatal("Close returned while a Sign was in flight")
-	case <-time.After(50 * time.Millisecond):
+	case <-closed: // Close does not wait, but must not free the key yet
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close blocked behind a Sign in flight")
 	}
 	close(proceed)
 	if err := <-signed; err != nil {
 		t.Fatalf("sign: %v", err)
 	}
-	<-closed
+	// The Sign released the reference on its way out.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		k.mu.RLock()
+		ref := k.ref
+		k.mu.RUnlock()
+		if ref == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the reference was not released after the last Sign")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if _, err := k.Sign([]byte("m")); err == nil {
 		t.Error("Sign after Close succeeded")
 	}
