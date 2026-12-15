@@ -85,8 +85,9 @@ Errors of `LoadSecureEnclaveKey`:
   accepts. It is **not** licence to make a new key (the same code can come from
   a Secure Enclave that is briefly unreachable): stop and tell an operator.
 - `*Error` with `Op` `secureenclave-load-timeout`: Security.framework blocked
-  (30 s deadline). Measured on a real Secure Enclave over all 324 single-bit
-  flips of a blob: 256 refused, 62 blocked (the last 62 bytes, every time), 6
+  (30 s deadline). Measured on a real Secure Enclave over a 324-byte blob
+  with one bit flipped (bit 0 of each byte, 324 cases; not all 2592 flips):
+  256 refused, 62 blocked (the last 62 bytes, every time), 6
   still loaded and signed with the original key. A damaged blob can therefore
   time out instead of being refused. Do not retry in a loop and do not replace
   the key: a timed-out call keeps an OS thread until Security.framework

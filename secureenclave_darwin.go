@@ -273,7 +273,8 @@ func cfError(op string, e uintptr) error {
 // The creation runs under the same deadline as [LoadSecureEnclaveKey]: past it
 // the call returns an *Error with Op "secureenclave-create-timeout" (after a
 // hung load the Secure Enclave can block creation for at least 30 minutes), and a key that
-// arrives late is closed.
+// arrives late is closed. While an earlier call is still stuck, a new call
+// returns the same timeout error at once, without starting any work.
 func NewSecureEnclaveKey() (*SecureEnclaveKey, error) {
 	if err := seLoader(); err != nil {
 		return nil, err
@@ -340,7 +341,8 @@ func createSecureEnclaveKey() (*SecureEnclaveKey, error) {
 // *Error.
 //
 // A damaged blob does NOT always give [ErrSecureEnclaveBlob]. Measured on a
-// real Secure Enclave over every single-bit flip of a 324-byte blob: 256
+// real Secure Enclave over a 324-byte blob with bit 0 of each byte flipped
+// in turn (324 cases, not all 2592 single-bit flips): 256
 // refused, 62 made Security.framework block in SecKeyCreateWithData (always
 // the same ones: the last 62 bytes), and 6 still loaded and signed with the
 // original public key. The load therefore runs under a deadline (30 s): past
