@@ -569,12 +569,12 @@ func finishSecureEnclaveKey(ref uintptr, blob []byte) (*SecureEnclaveKey, error)
 // ecdsa.VerifyASN1 verifies against the SHA-256 of message.
 //
 // The call runs under the 30 s deadline: past it Sign returns an *Error with
-// Op "secureenclave-sign-timeout", and while that call is still stuck further
-// Sign calls on this key return the same error at once, so a caller retrying
-// after a timeout pins no further thread. Sign calls that overlap before any
+// Op "secureenclave-sign-timeout", and while any timed-out call is still stuck
+// further Sign calls on this key return the same error at once, so a caller
+// retrying after a timeout pins no further thread. Sign calls that overlap before any
 // has timed out each hold a thread until they return or time out.
 func (k *SecureEnclaveKey) Sign(message []byte) ([]byte, error) {
-	if k.signStuck.Load() {
+	if k.signStuck.Load() > 0 {
 		return nil, &Error{Op: "secureenclave-sign-timeout", Status: -1}
 	}
 	type result struct {
@@ -589,7 +589,7 @@ func (k *SecureEnclaveKey) Sign(message []byte) ([]byte, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if abandoned {
-			k.signStuck.Store(false)
+			k.signStuck.Add(-1)
 			return
 		}
 		done <- result{sig, err}
@@ -608,7 +608,7 @@ func (k *SecureEnclaveKey) Sign(message []byte) ([]byte, error) {
 		default:
 		}
 		abandoned = true
-		k.signStuck.Store(true)
+		k.signStuck.Add(1)
 		return nil, &Error{Op: "secureenclave-sign-timeout", Status: -1}
 	}
 }

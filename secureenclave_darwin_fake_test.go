@@ -469,6 +469,64 @@ func TestFakeConcurrentCallsRefusedAtOnce(t *testing.T) {
 	f.assertNoLeak()
 }
 
+// TestFakeSignStuckCounts: with two Signs stuck, the key stays refused until
+// both have returned.
+func TestFakeSignStuckCounts(t *testing.T) {
+	f := installFake(t)
+	k, err := NewSecureEnclaveKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := secureEnclaveLoadTimeout
+	defer func() { secureEnclaveLoadTimeout = old }()
+	secureEnclaveLoadTimeout = 100 * time.Millisecond
+	var entered atomic.Int32
+	release := make(chan struct{})
+	f.signHook = func() { entered.Add(1); <-release }
+	errs := make(chan error, 2)
+	// The fake is not safe for concurrent calls, so the second Sign starts only
+	// once the first is parked in the hook; both still overlap before any
+	// timeout (the deadline is far longer than the wait).
+	secureEnclaveLoadTimeout = 2 * time.Second
+	for i := 1; i <= 2; i++ {
+		go func() { _, err := k.Sign([]byte("m")); errs <- err }()
+		for entered.Load() != int32(i) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errs; !isOp(err, "secureenclave-sign-timeout") {
+			t.Fatalf("sign: %v", err)
+		}
+	}
+	if c := entered.Load(); c != 2 {
+		t.Fatalf("%d signatures entered, want 2", c)
+	}
+	release <- struct{}{} // one of the two returns; the other is still stuck
+	deadline := time.Now().Add(5 * time.Second)
+	for k.signStuck.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("stuck count = %d, want 1", k.signStuck.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := k.Sign([]byte("m")); !isOp(err, "secureenclave-sign-timeout") {
+		t.Fatalf("sign with one still stuck: %v", err)
+	}
+	if c := entered.Load(); c != 2 {
+		t.Errorf("a refused Sign reached the API: %d entered", c)
+	}
+	release <- struct{}{}
+	for k.signStuck.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("stuck count did not return to 0")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	k.Close()
+	f.assertNoLeak()
+}
+
 // TestFakeSignTimeout: a hung Sign returns the sign timeout, further Sign calls
 // on that key fail at once, and Close does not wait for the stuck call.
 func TestFakeSignTimeout(t *testing.T) {
@@ -505,7 +563,7 @@ func TestFakeSignTimeout(t *testing.T) {
 		k.mu.Lock()
 		ref := k.ref
 		k.mu.Unlock()
-		if ref == 0 && !k.signStuck.Load() {
+		if ref == 0 && k.signStuck.Load() == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -592,6 +650,12 @@ func TestFakeCloseWaitsForSign(t *testing.T) {
 	case <-closed: // Close does not wait, but must not free the key yet
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close blocked behind a Sign in flight")
+	}
+	k.mu.Lock()
+	held := k.ref != 0
+	k.mu.Unlock()
+	if !held {
+		t.Fatal("Close freed the key under a Sign in flight")
 	}
 	close(proceed)
 	if err := <-signed; err != nil {

@@ -43,7 +43,7 @@ type SecureEnclaveKey struct {
 	closed   bool // Close was called; guarded by mu
 	inflight int  // Sign calls holding ref; guarded by mu; the last one out releases a closed key's ref
 
-	signStuck atomic.Bool // a Sign passed its deadline and has not returned
+	signStuck atomic.Int32 // Sign calls past their deadline that have not returned
 }
 
 // ErrSecureEnclaveBlob is returned by [LoadSecureEnclaveKey] when the blob is
