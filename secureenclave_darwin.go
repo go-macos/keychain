@@ -272,7 +272,7 @@ func cfError(op string, e uintptr) error {
 //
 // The creation runs under the same deadline as [LoadSecureEnclaveKey]: past it
 // the call returns an *Error with Op "secureenclave-create-timeout" (after a
-// hung load the Secure Enclave can block creation for minutes), and a key that
+// hung load the Secure Enclave can block creation for at least 30 minutes), and a key that
 // arrives late is closed.
 func NewSecureEnclaveKey() (*SecureEnclaveKey, error) {
 	if err := seLoader(); err != nil {

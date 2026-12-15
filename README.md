@@ -93,7 +93,8 @@ Errors of `LoadSecureEnclaveKey`:
   returns, so while one is stuck every further load or creation returns the
   timeout at once.
 - `NewSecureEnclaveKey` has the same deadline (`secureenclave-create-timeout`):
-  after a hang the Secure Enclave can refuse to create keys for minutes.
+  after a hang the Secure Enclave can refuse to create keys for a long time
+  (measured: at least 30 minutes).
 
 ## Why not `zalando/go-keyring` or `os/exec`?
 

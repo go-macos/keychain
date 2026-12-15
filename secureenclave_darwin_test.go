@@ -18,6 +18,10 @@ import (
 func newKeyOrSkip(t *testing.T) *SecureEnclaveKey {
 	t.Helper()
 	k, err := NewSecureEnclaveKey()
+	if isOp(err, "secureenclave-create-timeout") {
+		// A stuck Secure Enclave is a failure to report, not an absence.
+		t.Fatalf("Secure Enclave blocked on key creation: %v", err)
+	}
 	if err != nil {
 		t.Skipf("no usable Secure Enclave here: %v", err)
 	}
