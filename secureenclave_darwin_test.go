@@ -106,16 +106,30 @@ func TestSecureEnclaveSignEmpty(t *testing.T) {
 func TestSecureEnclaveFlippedBlob(t *testing.T) {
 	k := newKeyOrSkip(t)
 	blob := k.Blob()
+	old := secureEnclaveLoadTimeout
+	secureEnclaveLoadTimeout = time.Second
+	defer func() { secureEnclaveLoadTimeout = old }()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 0; i < len(blob); i += 7 {
+		var bad_, hung, good int
+		defer func() { t.Logf("%d bytes: %d refused, %d timed out, %d still signed", len(blob), bad_, hung, good) }()
+		for i := 0; i < len(blob); i++ {
 			bad := append([]byte(nil), blob...)
 			bad[i] ^= 0x01
 			got, err := LoadSecureEnclaveKey(bad)
 			if err != nil {
+				switch {
+				case errors.Is(err, ErrSecureEnclaveBlob):
+					bad_++
+				case isOp(err, "secureenclave-load-timeout"):
+					hung++ // Security.framework blocked: bounded, and not a "bad blob" verdict
+				default:
+					t.Errorf("byte %d: %v, want ErrSecureEnclaveBlob or a timeout", i, err)
+				}
 				continue
 			}
+			good++
 			if _, err := got.Sign([]byte("m")); err != nil {
 				t.Errorf("byte %d: loaded a key that cannot sign: %v", i, err)
 			}
@@ -124,7 +138,7 @@ func TestSecureEnclaveFlippedBlob(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(60 * time.Second):
-		t.Fatal("LoadSecureEnclaveKey did not return within 60s")
+	case <-time.After(10 * time.Minute):
+		t.Fatal("LoadSecureEnclaveKey did not return within 10 minutes")
 	}
 }

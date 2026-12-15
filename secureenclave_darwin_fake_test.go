@@ -306,9 +306,22 @@ func TestFakeLoadFailures(t *testing.T) {
 		{"createWithData decode", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, errSecDecode }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
 		{"createWithData invalid data", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, errSecInvalidData }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
 		{"createWithData not found", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, int(errSecItemNotFound) }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
-		{"probe sign fails", func(f *fakeSE) { f.failSignCall = 1 }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"createWithData damaged blob", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "createWithData", true, errSecBlob }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"probe sign fails, no status", func(f *fakeSE) { f.failSignCall = 1 }, func(e error) bool {
+			var x *Error
+			return !errors.Is(e, ErrSecureEnclaveBlob) && errors.As(e, &x) && x.Status == -1
+		}},
+		{"probe sign other code", func(f *fakeSE) { f.failOp, f.errHandle = "sign", true }, func(e error) bool {
+			var x *Error
+			return !errors.Is(e, ErrSecureEnclaveBlob) && errors.As(e, &x) && x.Status == fakeErrCode
+		}},
+		{"probe sign blob code", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "sign", true, errSecBlob }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"probe sign damaged blob code", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "sign", true, errSecSignBlob }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"probe sign not found", func(f *fakeSE) { f.failOp, f.errHandle, f.code = "sign", true, int(errSecItemNotFound) }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
 		{"newDict", func(f *fakeSE) { f.failOp = "newDict" }, func(e error) bool { return isOp(e, "secureenclave-dict") }},
-		{"copyPublic", func(f *fakeSE) { f.failOp = "copyPublic" }, func(e error) bool { return isOp(e, "secureenclave-public") }},
+		{"copyPublic is a bad blob", func(f *fakeSE) { f.failOp = "copyPublic" }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"copyExternal is a bad blob", func(f *fakeSE) { f.failOp, f.errHandle = "copyExternal", true }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
+		{"bad public key is a bad blob", func(f *fakeSE) { f.pub = []byte{1, 2, 3} }, func(e error) bool { return errors.Is(e, ErrSecureEnclaveBlob) }},
 	} {
 		f := installFake(t)
 		c.setup(f)
@@ -318,6 +331,24 @@ func TestFakeLoadFailures(t *testing.T) {
 		}
 		f.assertNoLeak()
 	}
+}
+
+func TestFakeLoadTimeout(t *testing.T) {
+	f := installFake(t)
+	old, oldHook := secureEnclaveLoadTimeout, abandonedHook
+	defer func() { secureEnclaveLoadTimeout, abandonedHook = old, oldHook }()
+	secureEnclaveLoadTimeout = 50 * time.Millisecond
+	proceed := make(chan struct{})
+	closed := make(chan struct{})
+	abandonedHook = func() { close(closed) }
+	f.signHook = func() { <-proceed } // the probe signature hangs
+	k, err := LoadSecureEnclaveKey([]byte("a blob"))
+	if k != nil || !isOp(err, "secureenclave-load-timeout") || errors.Is(err, ErrSecureEnclaveBlob) {
+		t.Fatalf("key %v err %v", k, err)
+	}
+	close(proceed)
+	<-closed // the late key was closed, not leaked
+	f.assertNoLeak()
 }
 
 func isOp(err error, op string) bool {
