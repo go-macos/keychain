@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -268,10 +269,19 @@ func cfError(op string, e uintptr) error {
 // NewSecureEnclaveKey creates a fresh P-256 key inside the Secure Enclave.
 // It fails with an *Error when this machine has none (no T2 or Apple silicon
 // chip), or when the caller may not use it.
+//
+// The creation runs under the same deadline as [LoadSecureEnclaveKey]: past it
+// the call returns an *Error with Op "secureenclave-create-timeout" (after a
+// hung load the Secure Enclave can block creation for minutes), and a key that
+// arrives late is closed.
 func NewSecureEnclaveKey() (*SecureEnclaveKey, error) {
 	if err := seLoader(); err != nil {
 		return nil, err
 	}
+	return boundedSecureEnclave("secureenclave-create-timeout", createSecureEnclaveKey)
+}
+
+func createSecureEnclaveKey() (*SecureEnclaveKey, error) {
 	var acErr uintptr
 	ac := se.acCreate(&acErr)
 	if ac == 0 {
@@ -324,23 +334,46 @@ func NewSecureEnclaveKey() (*SecureEnclaveKey, error) {
 }
 
 // LoadSecureEnclaveKey reopens a key from the [SecureEnclaveKey.Blob] of an
-// earlier NewSecureEnclaveKey on this machine. A blob made on another machine,
-// or damaged, fails with [ErrSecureEnclaveBlob]; the key is proved to sign once
-// before it is returned. Any other failure keeps its status in an *Error.
+// earlier NewSecureEnclaveKey on this machine. The key is proved to sign once
+// before it is returned. A blob made on another machine, or damaged, usually
+// fails with [ErrSecureEnclaveBlob]; any other failure keeps its status in an
+// *Error.
 //
-// Security.framework can block forever inside SecKeyCreateWithData on a
-// damaged blob. The load therefore runs under a deadline (30 s): past it the
-// call returns an *Error with Op "secureenclave-load-timeout", which is NOT
-// [ErrSecureEnclaveBlob] (a slow machine must not make a caller replace its
-// key). The stuck call is abandoned and its key, if one ever comes back, is
-// closed. After a real hang the system may refuse new Secure Enclave keys for
-// a while.
+// A damaged blob does NOT always give [ErrSecureEnclaveBlob]. Measured on a
+// real Secure Enclave over every single-bit flip of a 324-byte blob: 256
+// refused, 62 made Security.framework block in SecKeyCreateWithData (always
+// the same ones: the last 62 bytes), and 6 still loaded and signed with the
+// original public key. The load therefore runs under a deadline (30 s): past
+// it the call returns an *Error with Op "secureenclave-load-timeout".
+//
+// Neither error proves by itself that the key is gone: see
+// [ErrSecureEnclaveBlob]. A caller must not make a new key on a timeout, and
+// must not retry a timeout in a loop: each timed-out call keeps one goroutine
+// and one OS thread until Security.framework returns, perhaps never. While any
+// such call is still stuck, further loads and creations return the timeout
+// error at once, without starting another. After a real hang the Secure
+// Enclave may also block or refuse new keys for a while.
 func LoadSecureEnclaveKey(blob []byte) (*SecureEnclaveKey, error) {
 	if len(blob) == 0 || len(blob) > maxSecureEnclaveBlob {
 		return nil, ErrSecureEnclaveBlob
 	}
 	if err := seLoader(); err != nil {
 		return nil, err
+	}
+	own := append([]byte(nil), blob...)
+	return boundedSecureEnclave("secureenclave-load-timeout", func() (*SecureEnclaveKey, error) {
+		return loadSecureEnclaveKey(own)
+	})
+}
+
+// stuckSecureEnclave counts the abandoned calls that have not returned yet.
+var stuckSecureEnclave atomic.Int32
+
+// boundedSecureEnclave runs f under the deadline. At most one abandoned call
+// is tolerated at a time, so a retrying caller cannot pile up threads.
+func boundedSecureEnclave(timeoutOp string, f func() (*SecureEnclaveKey, error)) (*SecureEnclaveKey, error) {
+	if stuckSecureEnclave.Load() > 0 {
+		return nil, &Error{Op: timeoutOp, Status: -1}
 	}
 	type result struct {
 		k   *SecureEnclaveKey
@@ -349,21 +382,22 @@ func LoadSecureEnclaveKey(blob []byte) (*SecureEnclaveKey, error) {
 	var mu sync.Mutex
 	abandoned := false
 	done := make(chan result, 1)
-	own := append([]byte(nil), blob...)
+	timeout := secureEnclaveLoadTimeout
 	go func() {
-		k, err := loadSecureEnclaveKey(own)
+		k, err := f()
 		mu.Lock()
 		defer mu.Unlock()
 		if abandoned {
 			if k != nil {
 				k.Close()
 			}
+			stuckSecureEnclave.Add(-1)
 			abandonedHook()
 			return
 		}
 		done <- result{k, err}
 	}()
-	timer := time.NewTimer(secureEnclaveLoadTimeout)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case r := <-done:
@@ -377,11 +411,13 @@ func LoadSecureEnclaveKey(blob []byte) (*SecureEnclaveKey, error) {
 		default:
 		}
 		abandoned = true
-		return nil, &Error{Op: "secureenclave-load-timeout", Status: -1}
+		stuckSecureEnclave.Add(1)
+		return nil, &Error{Op: timeoutOp, Status: -1}
 	}
 }
 
-// secureEnclaveLoadTimeout bounds LoadSecureEnclaveKey; tests shrink it.
+// secureEnclaveLoadTimeout bounds LoadSecureEnclaveKey and NewSecureEnclaveKey;
+// tests shrink it.
 var secureEnclaveLoadTimeout = 30 * time.Second
 
 // abandonedHook runs once an abandoned load has cleaned up; tests wait on it.
@@ -420,16 +456,14 @@ func loadSecureEnclaveKey(blob []byte) (*SecureEnclaveKey, error) {
 		// means the blob is bad.
 		return nil, ErrSecureEnclaveBlob
 	}
-	if err == nil {
-		// A damaged blob can still yield a key reference (and even the
-		// original public key) that the Secure Enclave then refuses to use.
-		// Prove the key signs before handing it out.
-		if _, perr := k.Sign(probeMessage); perr != nil {
-			k.Close()
-			k, err = nil, probeError(perr)
-		}
+	// A damaged blob can still yield a key reference (and even the original
+	// public key) that the Secure Enclave then refuses to use. Prove the key
+	// signs before handing it out.
+	if _, perr := k.Sign(probeMessage); perr != nil {
+		k.Close()
+		return nil, probeError(perr)
 	}
-	return k, err
+	return k, nil
 }
 
 // probeMessage is signed once by LoadSecureEnclaveKey to prove the key works.

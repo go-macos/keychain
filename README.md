@@ -79,6 +79,22 @@ handle that only this machine's Secure Enclave can use) and reloads it with
 with an unsigned binary on Apple silicon). On a Mac without a Secure Enclave,
 creation fails with `*Error`; the tests skip there.
 
+Errors of `LoadSecureEnclaveKey`:
+
+- `ErrSecureEnclaveBlob`: the blob is not a representation this Secure Enclave
+  accepts. It is **not** licence to make a new key (the same code can come from
+  a Secure Enclave that is briefly unreachable): stop and tell an operator.
+- `*Error` with `Op` `secureenclave-load-timeout`: Security.framework blocked
+  (30 s deadline). Measured on a real Secure Enclave over all 324 single-bit
+  flips of a blob: 256 refused, 62 blocked (the last 62 bytes, every time), 6
+  still loaded and signed with the original key. A damaged blob can therefore
+  time out instead of being refused. Do not retry in a loop and do not replace
+  the key: a timed-out call keeps an OS thread until Security.framework
+  returns, so while one is stuck every further load or creation returns the
+  timeout at once.
+- `NewSecureEnclaveKey` has the same deadline (`secureenclave-create-timeout`):
+  after a hang the Secure Enclave can refuse to create keys for minutes.
+
 ## Why not `zalando/go-keyring` or `os/exec`?
 
 `go-keyring` shells out to the `security` CLI on macOS, which puts the secret on

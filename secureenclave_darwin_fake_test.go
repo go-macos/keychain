@@ -5,6 +5,7 @@ package keychain
 import (
 	"bytes"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ type fakeSE struct {
 	failDictCall int  // 1-based newDict call that returns 0
 	dictCalls    int
 	signHook     func()
+	createHook   func()
 	failSignCall int // 1-based sign call that returns 0
 	signCalls    int
 
@@ -108,7 +110,12 @@ func (f *fakeSE) api() seAPI {
 			f.data[fakeOIDHandle] = f.oid
 			return fakeOIDHandle
 		},
-		createRandom:   func(a uintptr, e *uintptr) uintptr { return f.op("createRandom", e, nil) },
+		createRandom: func(a uintptr, e *uintptr) uintptr {
+			if f.createHook != nil {
+				f.createHook()
+			}
+			return f.op("createRandom", e, nil)
+		},
 		createWithData: func(d, a uintptr, e *uintptr) uintptr { return f.op("createWithData", e, nil) },
 		copyPublic:     func(k uintptr) uintptr { return f.op("copyPublic", nil, nil) },
 		copyExternal:   func(k uintptr, e *uintptr) uintptr { return f.op("copyExternal", e, f.pub) },
@@ -346,8 +353,50 @@ func TestFakeLoadTimeout(t *testing.T) {
 	if k != nil || !isOp(err, "secureenclave-load-timeout") || errors.Is(err, ErrSecureEnclaveBlob) {
 		t.Fatalf("key %v err %v", k, err)
 	}
+	// While the call is stuck, a retry fails at once: no new goroutine, no
+	// new call into Security.framework.
+	seLoader = func() error { return nil } // the stuck worker owns f's counters
+	goroutines := runtime.NumGoroutine()
+	if k, err := LoadSecureEnclaveKey([]byte("a blob")); k != nil || !isOp(err, "secureenclave-load-timeout") {
+		t.Fatalf("retry: key %v err %v", k, err)
+	}
+	if k, err := NewSecureEnclaveKey(); k != nil || !isOp(err, "secureenclave-create-timeout") {
+		t.Fatalf("create while stuck: key %v err %v", k, err)
+	}
+	if n := runtime.NumGoroutine(); n != goroutines {
+		t.Errorf("a refused call started a goroutine: %d, was %d", n, goroutines)
+	}
 	close(proceed)
 	<-closed // the late key was closed, not leaked
+	f.assertNoLeak()
+	if n := stuckSecureEnclave.Load(); n != 0 {
+		t.Errorf("stuck counter %d after the abandoned call returned", n)
+	}
+	// Once it has returned, loading works again.
+	f.signHook = nil
+	k, err = LoadSecureEnclaveKey([]byte("a blob"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Close()
+	f.assertNoLeak()
+}
+
+func TestFakeCreateTimeout(t *testing.T) {
+	f := installFake(t)
+	old, oldHook := secureEnclaveLoadTimeout, abandonedHook
+	defer func() { secureEnclaveLoadTimeout, abandonedHook = old, oldHook }()
+	secureEnclaveLoadTimeout = 50 * time.Millisecond
+	proceed := make(chan struct{})
+	closed := make(chan struct{})
+	abandonedHook = func() { close(closed) }
+	f.createHook = func() { <-proceed }
+	k, err := NewSecureEnclaveKey()
+	if k != nil || !isOp(err, "secureenclave-create-timeout") {
+		t.Fatalf("key %v err %v", k, err)
+	}
+	close(proceed)
+	<-closed // the late key was closed
 	f.assertNoLeak()
 }
 

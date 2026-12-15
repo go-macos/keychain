@@ -3,6 +3,7 @@
 package keychain
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
@@ -102,8 +103,16 @@ func TestSecureEnclaveSignEmpty(t *testing.T) {
 }
 
 // TestSecureEnclaveFlippedBlob: a blob with one damaged byte either fails to
-// load or yields a key that signs; never a key that cannot.
+// load, or yields a key with the ORIGINAL public key that signs, or (rarely)
+// makes Security.framework block, which LoadSecureEnclaveKey bounds. It is
+// opt-in (KEYCHAIN_SE_HANG_TEST=1): a real hang can leave this machine's
+// Secure Enclave slow to create keys for minutes, and a stuck call pins an OS
+// thread for the life of the process, so the walk stops at the first timeout
+// and checks that the next load is then refused at once.
 func TestSecureEnclaveFlippedBlob(t *testing.T) {
+	if os.Getenv("KEYCHAIN_SE_HANG_TEST") != "1" {
+		t.Skip("set KEYCHAIN_SE_HANG_TEST=1: may leave the Secure Enclave stuck for a while")
+	}
 	k := newKeyOrSkip(t)
 	blob := k.Blob()
 	old := secureEnclaveLoadTimeout
@@ -112,8 +121,8 @@ func TestSecureEnclaveFlippedBlob(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		var bad_, hung, good int
-		defer func() { t.Logf("%d bytes: %d refused, %d timed out, %d still signed", len(blob), bad_, hung, good) }()
+		var refused, good int
+		defer func() { t.Logf("%d bytes walked: %d refused, %d still signed", len(blob), refused, good) }()
 		for i := 0; i < len(blob); i++ {
 			bad := append([]byte(nil), blob...)
 			bad[i] ^= 0x01
@@ -121,17 +130,28 @@ func TestSecureEnclaveFlippedBlob(t *testing.T) {
 			if err != nil {
 				switch {
 				case errors.Is(err, ErrSecureEnclaveBlob):
-					bad_++
+					refused++
 				case isOp(err, "secureenclave-load-timeout"):
-					hung++ // Security.framework blocked: bounded, and not a "bad blob" verdict
+					t.Logf("byte %d: timeout (Security.framework blocked)", i)
+					start := time.Now()
+					if _, err := LoadSecureEnclaveKey(bad); !isOp(err, "secureenclave-load-timeout") || time.Since(start) > 500*time.Millisecond {
+						t.Errorf("retry while stuck: %v after %v, want an immediate timeout", err, time.Since(start))
+					}
+					return // the abandoned call is still stuck: stop here
 				default:
 					t.Errorf("byte %d: %v, want ErrSecureEnclaveBlob or a timeout", i, err)
 				}
 				continue
 			}
 			good++
-			if _, err := got.Sign([]byte("m")); err != nil {
+			if !bytes.Equal(got.PublicKey(), k.PublicKey()) {
+				t.Errorf("byte %d: loaded a key with another public key", i)
+			}
+			msg := []byte("m")
+			if der, err := got.Sign(msg); err != nil {
 				t.Errorf("byte %d: loaded a key that cannot sign: %v", i, err)
+			} else if !verify(t, k.PublicKey(), msg, der) {
+				t.Errorf("byte %d: signature does not verify under the original key", i)
 			}
 			got.Close()
 		}

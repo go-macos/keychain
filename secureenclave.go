@@ -42,6 +42,8 @@ type SecureEnclaveKey struct {
 // Secure Enclave accepts. A daemon should treat it as "stop and tell an
 // operator", not as licence to make a new key: the error code -3 (not
 // available) is also what a Secure Enclave that is briefly unreachable can say.
+// A damaged blob can also time out instead (an *Error with Op
+// "secureenclave-load-timeout"); that is no more a licence to make a new key.
 var ErrSecureEnclaveBlob = errors.New("keychain: invalid Secure Enclave key representation")
 
 // maxSecureEnclaveBlob bounds the representation [LoadSecureEnclaveKey]
