@@ -57,6 +57,46 @@ Access-controlled items are pinned to
 replaced atomically (delete-then-add) on each write. Reading a `UserPresence`
 item triggers the system biometric prompt.
 
+### Secure Enclave signing keys
+
+`NewSecureEnclaveKey` creates a non-exportable ECDSA P-256 key inside the
+Secure Enclave; `Sign` signs with it (ASN.1 DER over the SHA-256 of the
+message); `PublicKey` is the 65-byte X9.63 point.
+
+```go
+k, err := keychain.NewSecureEnclaveKey()
+os.WriteFile("/var/db/app/machine.key", k.Blob(), 0o600) // opaque handle, not the key
+...
+k, err = keychain.LoadSecureEnclaveKey(blob)             // same key, same public key
+der, err := k.Sign(message)
+```
+
+The key is **not** stored in a keychain: a permanent Secure Enclave key needs
+a `keychain-access-groups` entitlement, and an unsigned binary gets
+`-34018`. The caller persists `Blob()` (the key's `kSecAttrTokenOID`, a wrapped
+handle that only this machine's Secure Enclave can use) and reloads it with
+`LoadSecureEnclaveKey`. Needs no code signing and no entitlement (measured
+with an unsigned binary on Apple silicon). On a Mac without a Secure Enclave,
+creation fails with `*Error`; the tests skip there.
+
+Errors of `LoadSecureEnclaveKey`:
+
+- `ErrSecureEnclaveBlob`: the blob is not a representation this Secure Enclave
+  accepts. It is **not** licence to make a new key (the same code can come from
+  a Secure Enclave that is briefly unreachable): stop and tell an operator.
+- `*Error` with `Op` `secureenclave-load-timeout`: Security.framework blocked
+  (30 s deadline). Measured on a real Secure Enclave over a 324-byte blob
+  with one bit flipped (bit 0 of each byte, 324 cases; not all 2592 flips):
+  256 refused, 62 blocked (the last 62 bytes, every time), 6
+  still loaded and signed with the original key. A damaged blob can therefore
+  time out instead of being refused. Do not retry in a loop and do not replace
+  the key: a timed-out call keeps an OS thread until Security.framework
+  returns, so while one is stuck every further load or creation returns the
+  timeout at once.
+- `NewSecureEnclaveKey` has the same deadline (`secureenclave-create-timeout`):
+  after a hang the Secure Enclave can refuse to create keys for a long time
+  (measured: at least 30 minutes).
+
 ## Why not `zalando/go-keyring` or `os/exec`?
 
 `go-keyring` shells out to the `security` CLI on macOS, which puts the secret on
